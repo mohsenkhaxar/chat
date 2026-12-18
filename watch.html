@@ -32,14 +32,16 @@
       border-radius: 12px;
       padding: 14px;
     }
-    .row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; align-items: flex-end; }
+    .id { flex: 1 1 220px; }
+    label { display: block; margin-bottom: 4px; color: var(--muted); font-size: 0.82rem; }
     input, button {
       border-radius: 8px;
       border: 1px solid var(--border);
       font-size: 1rem;
       padding: 11px 18px;
     }
-    input { background: var(--panel-2); color: var(--text); flex: 1; min-width: 0; }
+    input { background: var(--panel-2); color: var(--text); width: 100%; }
     button { background: #334155; color: #fff; border: none; cursor: pointer; font-weight: 600; }
     button:hover { filter: brightness(1.08); }
     button.primary { background: #16a34a; }
@@ -58,10 +60,17 @@
 <body>
   <div class="card">
     <video id="video" playsinline></video>
-    <p id="status" role="status">Press Start, then wait for the video.</p>
+    <p id="status" role="status">Enter both IDs, then press Start.</p>
     <p id="numbers"></p>
     <div class="row">
-      <input id="link" type="text" aria-label="Link from the phone app" placeholder="Paste the link from the phone app" autocomplete="off" hidden />
+      <div class="id">
+        <label for="my-id">My ID (the phone app's Peer ID)</label>
+        <input id="my-id" type="text" placeholder="e.g. IRAN1" maxlength="32" autocomplete="off" />
+      </div>
+      <div class="id">
+        <label for="peer-id">Peer ID (the phone app's My ID)</label>
+        <input id="peer-id" type="text" placeholder="e.g. SWEDEN1" maxlength="32" autocomplete="off" />
+      </div>
       <button id="start" class="primary" type="button">Start</button>
       <button id="sound" type="button" hidden>Turn sound on</button>
       <button id="full" type="button" hidden>Full screen</button>
@@ -359,7 +368,7 @@ async function receive(payload) {
     const bytes = fromBase64(payload.toString());
     const text = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(0, 12) }, key, bytes.slice(12));
     m = JSON.parse(new TextDecoder().decode(text));
-  } catch { return; } // not from someone who has the link
+  } catch { return; } // not from someone who knows both IDs
   if (seen.has(m.id) || (m.to && m.to !== me)) return; // each server delivers a copy
   seen.add(m.id);
   busy = m.type === 'busy';
@@ -437,22 +446,22 @@ function keepAsking() {
   if (pc?.connectionState === 'connected') return;
   if (offeredAt && now - offeredAt < 20000) return;
   if (lostAt && now - lostAt < 8000) return;
-  if (busy) say('Someone else is watching with this link. Waiting for them to finish.');
+  if (busy) say('Someone else is watching with these IDs. Waiting for them to finish.');
   else if (offeredAt) say('Could not connect directly to the phone; trying again. If this keeps happening, try other Wi-Fi or mobile data, or a VPN.');
-  else if (!pc) say('Waiting for the phone: play a video there and tap Capture.');
+  else if (!pc) say(`Waiting for ${$('peer-id').value.trim()}: play a video on the phone and tap Capture. Check that both IDs match.`);
   if (askedAt && now - askedAt < 10000) return;
   askedAt = now;
   sendToPhone({ type: 'ready' });
 }
 
 async function start() {
-  const code = /[0-9a-f]{32}/.exec($('link').value || location.hash)?.[0];
-  if (!code) {
-    $('link').hidden = false;
-    return say('Paste the link that the phone app shared, then press Start.');
-  }
+  const my = $('my-id').value.trim(), peer = $('peer-id').value.trim();
+  if (!my || !peer) return say('Enter My ID and Peer ID, then press Start.');
+  const code = JSON.stringify([peer.toUpperCase(), my.toUpperCase()]); // the phone's ID first
   if (!crypto.subtle) return say('Open this page with https:// in the address.');
-  $('start').hidden = $('link').hidden = true;
+  try { localStorage.watchIds = JSON.stringify([my, peer]); } catch {} // blocked in some private windows
+  $('start').hidden = true;
+  $('my-id').disabled = $('peer-id').disabled = true;
   $('sound').hidden = $('full').hidden = false;
   v.onvolumechange();
   v.disableRemotePlayback = true; // needed by iPhones
@@ -475,10 +484,12 @@ async function start() {
 }
 
 $('start').onclick = start;
-$('link').onkeydown = e => { if (e.key === 'Enter') start(); };
+$('my-id').onkeydown = $('peer-id').onkeydown = e => { if (e.key === 'Enter' && !$('start').hidden) start(); };
 $('sound').onclick = () => { v.muted = !v.muted; };
 $('full').onclick = () => (v.requestFullscreen ? v.requestFullscreen() : v.webkitEnterFullscreen());
-if (!location.hash) $('link').hidden = false;
+try {
+  [$('my-id').value, $('peer-id').value] = JSON.parse(localStorage.watchIds);
+} catch {} // first visit
 </script>
 </body>
 </html>

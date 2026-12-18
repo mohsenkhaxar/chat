@@ -10,10 +10,15 @@ import 'package:mqtt_client/mqtt_server_client.dart';
 /// servers. The video itself does not pass through them.
 ///
 /// Anyone can read those servers, so messages are encrypted with a key made from
-/// the code in the link. All servers are used at once, because the two sides may
+/// the two IDs: both sides must have entered the same ones. All servers are used at once, because the two sides may
 /// not be able to reach the same ones.
 class PeerLink {
-  PeerLink(this.code, {required this.onMessage, required this.onConnected});
+  PeerLink({
+    required String phoneId,
+    required String viewerId,
+    required this.onMessage,
+    required this.onConnected,
+  }) : _code = jsonEncode([phoneId.toUpperCase(), viewerId.toUpperCase()]);
 
   // Keep the same as in watch.html.
   static const _servers = [
@@ -23,7 +28,7 @@ class PeerLink {
     (host: 'broker.emqx.io', port: 8084, user: null),
   ];
 
-  final String code;
+  final String _code;
   final void Function(Map<String, dynamic> message) onMessage;
   final void Function() onConnected;
 
@@ -38,8 +43,8 @@ class PeerLink {
   Future<void> open() async {
     Future<List<int>> hash(String text) async =>
         (await Sha256().hash(utf8.encode(text))).bytes;
-    _key = SecretKey(await hash('key:$code'));
-    _topic = 'phone-video/${_hex((await hash('topic:$code')).take(16))}';
+    _key = SecretKey(await hash('key:$_code'));
+    _topic = 'phone-video/${_hex((await hash('topic:$_code')).take(16))}';
     for (final server in _servers) {
       unawaited(_stayConnected(server));
     }
@@ -123,7 +128,7 @@ class PeerLink {
         utf8.decode(await _cipher.decrypt(box, secretKey: _key)),
       ) as Map<String, dynamic>;
     } on Object {
-      return; // not from someone who has the link
+      return; // not from someone who knows both IDs
     }
     if (_closed || !_seen.add(message['id'] as String)) return;
     onMessage(message);

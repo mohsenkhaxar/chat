@@ -19,12 +19,13 @@ the page.
 ## Watching over the internet
 
 1. Put `watch.html`, `watch-sw.js` and `mqtt.min.js` from the folder above online
-   over https. The app expects them at the address in `_watchUrl` in `lib/main.dart`.
-2. In the app, choose **To peer** and tap **Share link**. The link stays the same, so
-   it needs sharing only once. Anyone who has it can watch, one person at a time.
-3. Play a video and tap **Capture**. The other person opens the link and taps Start.
+   over https.
+2. In the app, choose **To peer** and enter **My ID** and **Peer ID**. The other person
+   opens `watch.html` and enters the same two IDs the other way round. Both sides
+   remember them. Pick IDs that are hard to guess: anyone who knows both can watch.
+3. Play a video and tap **Capture**. The other person presses Start.
 
-Public MQTT servers carry the setup messages, encrypted with the code in the link.
+Public MQTT servers carry the setup messages, encrypted with a key made from the IDs.
 The video goes directly between the two devices. If either network blocks direct
 connections, add a relay (TURN server) to `ICE_SERVERS` in both `watch.html` and
 `capture.js`. Copy sends the original quality, so the phone's upload must keep up

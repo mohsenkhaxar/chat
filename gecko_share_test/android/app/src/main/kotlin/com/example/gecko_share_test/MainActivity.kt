@@ -44,11 +44,9 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "load" -> session.loadUri(call.arguments as String)
                 "back" -> session.goBack()
-                "code" -> return@setMethodCallHandler result.success(linkCode())
-                "share" -> startActivity(Intent.createChooser(
-                    Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, call.arguments as String),
-                    null,
-                ))
+                "ids" -> return@setMethodCallHandler result.success(ids())
+                "saveIds" -> getPreferences(MODE_PRIVATE).edit()
+                    .putString("my", call.argument("my")).putString("peer", call.argument("peer")).apply()
                 "mode" -> useHardwareDecoding(call.arguments == "copy")
                 "command" -> command(JSONObject(call.arguments as String))
                 else -> return@setMethodCallHandler result.notImplemented()
@@ -117,12 +115,12 @@ class MainActivity : FlutterActivity() {
         }.accept({ session.reload() }, { e -> showError("Could not switch the decoder: $e") })
     }
 
-    /** The secret in the link. It stays the same, so the link needs sharing only once. */
-    private fun linkCode(): String {
+    /** The IDs entered last time, or a new one for this phone. */
+    private fun ids(): Map<String, String> {
         val saved = getPreferences(MODE_PRIVATE)
-        return saved.getString("code", null) ?: ByteArray(16).also { SecureRandom().nextBytes(it) }
-            .joinToString("") { "%02x".format(it) }
-            .also { saved.edit().putString("code", it).apply() }
+        val letters = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        val new = { "PHONE-" + SecureRandom().let { r -> List(6) { letters[r.nextInt(letters.length)] } }.joinToString("") }
+        return mapOf("my" to (saved.getString("my", null) ?: new()), "peer" to (saved.getString("peer", null) ?: ""))
     }
 
     private fun newSession() = GeckoSession().apply {

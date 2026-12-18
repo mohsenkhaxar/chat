@@ -23,8 +23,9 @@ class _CaptureTestPageState extends State<CaptureTestPage> {
   static const _viewerUrl = 'ws://localhost:8090/phone';
   WebSocket? _viewer;
 
-  // The page that the other person opens; it must be online at this address.
-  static const _watchUrl = 'https://mohsenkhaxar.github.io/chat/watch.html';
+  // The other person enters the same two IDs, the other way round, in watch.html.
+  final _myId = TextEditingController();
+  final _peerId = TextEditingController();
   PeerLink? _peer;
   String? _watcher; // who is watching, and the page load they asked from
   String? _watcherPage;
@@ -48,6 +49,7 @@ class _CaptureTestPageState extends State<CaptureTestPage> {
   @override
   void initState() {
     super.initState();
+    _loadIds();
     _channel.setMethodCallHandler((call) async {
       if (!mounted) return;
       if (call.method == 'url') {
@@ -62,8 +64,17 @@ class _CaptureTestPageState extends State<CaptureTestPage> {
     });
   }
 
+  Future<void> _loadIds() async {
+    final ids = await _channel.invokeMapMethod<String, String>('ids');
+    if (!mounted) return;
+    _myId.text = ids!['my']!;
+    _peerId.text = ids['peer']!;
+  }
+
   @override
   void dispose() {
+    _myId.dispose();
+    _peerId.dispose();
     _channel.setMethodCallHandler(null);
     _url.dispose();
     _viewer?.close();
@@ -75,7 +86,12 @@ class _CaptureTestPageState extends State<CaptureTestPage> {
     setState(() {
       if (m['type'] == 'error') {
         _status = m['message'] as String;
-        _capturing = false;
+        if (_capturing) {
+          _capturing = false;
+          _command({'cmd': 'stop'});
+          _viewer?.close();
+          _closePeer();
+        }
       } else if (m['type'] == 'signal') {
         _viewer?.add(jsonEncode(m['data']));
         if (_watcher != null) {
@@ -89,7 +105,7 @@ class _CaptureTestPageState extends State<CaptureTestPage> {
             'Codec:    ${m['codec']}  audio: ${m['audio'] ? 'yes' : 'no'}\n'
             'To:       ${_peer != null
                 ? _watcher == null
-                      ? 'nobody yet; share the link'
+                      ? 'waiting for ${_peerId.text.trim()}'
                       : 'peer, ${m['ice']}'
                 : '${m['remote'] ? 'desktop viewer' : 'this phone (no viewer running)'}, ${m['ice']}'}';
       }
@@ -118,10 +134,13 @@ class _CaptureTestPageState extends State<CaptureTestPage> {
   }
 
   Future<void> _openPeer() async {
-    final code = await _channel.invokeMethod<String>('code');
+    final my = _myId.text.trim(), other = _peerId.text.trim();
+    await _channel.invokeMethod<void>('saveIds', {'my': my, 'peer': other});
     if (!mounted || !_capturing) return;
+    _peer?.close();
     final peer = _peer = PeerLink(
-      code!,
+      phoneId: my,
+      viewerId: other,
       onMessage: _onPeerMessage,
       onConnected: () => _peer?.send({'type': 'started'}),
     );
@@ -162,13 +181,14 @@ class _CaptureTestPageState extends State<CaptureTestPage> {
     peer?.close();
   }
 
-  Future<void> _shareLink() async {
-    final code = await _channel.invokeMethod<String>('code');
-    await _channel.invokeMethod<void>('share', '$_watchUrl#$code');
-  }
-
   Future<void> _toggleCapture() async {
     final start = !_capturing;
+    if (start &&
+        _target == 'peer' &&
+        (_myId.text.trim().isEmpty || _peerId.text.trim().isEmpty)) {
+      setState(() => _status = 'Enter My ID and Peer ID first.');
+      return;
+    }
     setState(() {
       _capturing = start;
       _status = start ? 'Starting...' : 'Stopped.';
@@ -187,7 +207,9 @@ class _CaptureTestPageState extends State<CaptureTestPage> {
     }
     if (!mounted || !_capturing) return;
     setState(() {
-      if (online) _status = 'Waiting for the other person to open the link.';
+      if (online) {
+        _status = 'Waiting for ${_peerId.text.trim()} to press Start.';
+      }
       if (_viewer != null) {
         _status = 'Open http://localhost:8090 on the computer.';
       }
@@ -215,6 +237,14 @@ class _CaptureTestPageState extends State<CaptureTestPage> {
         DropdownMenuItem(value: o.key, child: Text(o.value)),
     ],
     onChanged: _capturing ? null : (v) => setState(() => onChanged(v as T)),
+  );
+
+  Widget _idField(TextEditingController controller, String label) => TextField(
+    controller: controller,
+    enabled: !_capturing,
+    autocorrect: false,
+    inputFormatters: [LengthLimitingTextInputFormatter(32)],
+    decoration: InputDecoration(labelText: label, isDense: true),
   );
 
   void _load(String text) {
@@ -281,6 +311,17 @@ class _CaptureTestPageState extends State<CaptureTestPage> {
                     ),
                   ),
                 ),
+              if (!_floating && _target == 'peer')
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Row(
+                    spacing: 12,
+                    children: [
+                      Expanded(child: _idField(_myId, 'My ID')),
+                      Expanded(child: _idField(_peerId, 'Peer ID')),
+                    ],
+                  ),
+                ),
               if (!_floating)
                 Wrap(
                   spacing: 16,
@@ -290,10 +331,6 @@ class _CaptureTestPageState extends State<CaptureTestPage> {
                     FilledButton(
                       onPressed: _toggleCapture,
                       child: Text(_capturing ? 'Stop' : 'Capture'),
-                    ),
-                    OutlinedButton(
-                      onPressed: _shareLink,
-                      child: const Text('Share link'),
                     ),
                     _choice(_target, const {
                       'peer': 'To peer',
