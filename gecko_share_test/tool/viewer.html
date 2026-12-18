@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Phone stream viewer</title>
+<style>
+  body { margin: 0; background: #111; color: #eee; font: 14px system-ui; }
+  video { display: block; width: 100%; max-height: calc(100vh - 48px); background: #000; }
+  p { margin: 0; padding: 14px; font-family: ui-monospace, monospace; }
+</style>
+<video id="video" autoplay muted playsinline controls></video>
+<p id="status">Waiting for the phone: play a video there and tap Capture.</p>
+<script>
+const $ = id => document.getElementById(id);
+let pc, timer;
+const workerReady = navigator.serviceWorker.register('/sw.js').then(() => new Promise(done => {
+  if (navigator.serviceWorker.controller) done();
+  else navigator.serviceWorker.addEventListener('controllerchange', done, { once: true });
+}));
+
+// Copy mode: rebuild the phone's player from the data it was fed.
+function playCopy(p, say) {
+  const v = $('video'), buffers = [];
+  let ms, current, jobs = Promise.resolve(), received = 0, last = 0, lastFrames = 0, at = performance.now(), state, problem = '';
+  let isFile = false, jumped = 0, loadedAhead = () => 0;
+  const until = (target, name) => new Promise(r => target.addEventListener(name, r, { once: true }));
+  const alive = () => p === pc;
+
+  async function append(sb, op) {
+    for (;;) {
+      if (!alive() || ms.readyState === 'closed') return;
+      try {
+        if (sb.timestampOffset !== op.offset) sb.timestampOffset = op.offset;
+        sb.appendBuffer(op.data);
+        await until(sb, 'updateend');
+        return;
+      } catch (e) {
+        if (e.name !== 'QuotaExceededError') throw e;
+        const old = v.currentTime - 10; // full: drop what was already watched
+        if (sb.buffered.length && sb.buffered.start(0) < old) {
+          sb.remove(0, old);
+          await until(sb, 'updateend');
+        } else {
+          await new Promise(r => setTimeout(r, 1000));
+        }
+      }
+    }
+  }
+  async function run(op) {
+    if (!alive()) return;
+    if (op.op === 'reset') {
+      buffers.length = 0;
+      ms = new MediaSource();
+      v.srcObject = null;
+      v.src = URL.createObjectURL(ms);
+      await until(ms, 'sourceopen');
+    } else if (op.op === 'track') buffers[op.track] = ms.addSourceBuffer(op.type);
+    else if (op.op === 'append') await append(buffers[op.track], op);
+    else if (op.op === 'abort') buffers[op.track].abort();
+    else if (op.op === 'type') buffers[op.track].changeType(op.type);
+  }
+  const queue = op => { jobs = jobs.then(() => run(op)).catch(e => { problem = `${op.op}: ${e.name} ${e.message}`; }); };
+
+  // A plain file: the browser reads /phone-file/ through sw.js, which asks here for
+  // pieces. Pieces are fetched ahead of need and kept for a while.
+  async function playFile(channel) {
+    const BLOCK = 2 * 1024 * 1024, AHEAD = 24, KEEP = 60;
+    const blocks = new Map(), replies = new Map(), path = `/phone-file/${Date.now()}`;
+    let total = Infinity, type, incoming, filled = 0, nextId = 1, position = 0, active = 0;
+    isFile = true;
+
+    const request = index => new Promise((resolve, reject) => {
+      const id = nextId++;
+      replies.set(id, { resolve, reject });
+      channel.send(JSON.stringify({ id, start: index * BLOCK, end: Math.min((index + 1) * BLOCK, total) - 1 }));
+    });
+    function load(index) {
+      if (!blocks.has(index)) {
+        const block = { done: false };
+        active++;
+        block.data = request(index).then(d => { block.done = true; return d; })
+          .catch(e => { blocks.delete(index); problem = e.message; throw e; })
+          .finally(() => { active--; ahead(); });
+        block.data.catch(() => {});
+        blocks.set(index, block);
+      }
+      return blocks.get(index).data;
+    }
+    function ahead() {
+      if (!alive() || channel.readyState !== 'open' || problem) return;
+      for (let i = position; i <= position + AHEAD && i * BLOCK < total && active < 2; i++) load(i);
+      for (const i of blocks.keys()) {
+        if (blocks.size <= KEEP) break;
+        if (i !== 0 && (i < position - 4 || i > position + AHEAD)) blocks.delete(i);
+      }
+    }
+    loadedAhead = () => {
+      let n = 0;
+      while (blocks.get(position + 1 + n)?.done) n++;
+      return n * BLOCK;
+    };
+    channel.onmessage = e => {
+      if (typeof e.data === 'string') {
+        incoming = JSON.parse(e.data);
+        const reply = replies.get(incoming.id);
+        if (incoming.error) {
+          replies.delete(incoming.id);
+          return reply.reject(new Error(incoming.error));
+        }
+        total = incoming.total || total;
+        type = incoming.type;
+        incoming.data = new Uint8Array(incoming.size);
+        filled = 0;
+        return;
+      }
+      incoming.data.set(new Uint8Array(e.data), filled);
+      filled += e.data.byteLength;
+      received += e.data.byteLength;
+      if (filled === incoming.size) {
+        replies.get(incoming.id).resolve(incoming.data);
+        replies.delete(incoming.id);
+      }
+    };
+    const onRequest = async ({ data: { file, start }, ports: [port] }) => {
+      if (file !== path) return;
+      if (!alive()) {
+        navigator.serviceWorker.removeEventListener('message', onRequest);
+        return port.postMessage({ error: 'closed' });
+      }
+      try {
+        const index = Math.floor(start / BLOCK);
+        problem = '';
+        const wanted = load(index);
+        position = index;
+        ahead();
+        const block = await wanted;
+        port.postMessage({ data: block.slice(start - index * BLOCK), total, type });
+      } catch (error) {
+        port.postMessage({ error: error.message });
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onRequest);
+    navigator.serviceWorker.startMessages();
+    await workerReady;
+    if (channel.readyState !== 'open') await until(channel, 'open');
+    if (!alive()) return;
+    v.srcObject = null;
+    v.src = path;
+  }
+
+  let subtitles;
+  function showSubtitles(m) {
+    if (m.subtitles === 'reset') {
+      for (const t of v.textTracks) t.mode = 'disabled';
+      subtitles = v.addTextTrack('subtitles', m.label || 'From the phone', m.language);
+      subtitles.mode = 'showing';
+    } else {
+      for (const [start, end, text] of m.subtitles) subtitles?.addCue(new VTTCue(start, end, text));
+    }
+  }
+
+  function follow() {
+    if (!state || (!v.buffered.length && !isFile)) return;
+    const target = state.time + (state.paused ? 0 : (performance.now() - state.at) / 1000 * state.rate);
+    const has = [...Array(v.buffered.length).keys()].some(i => v.buffered.start(i) <= target && v.buffered.end(i) > target + 0.5);
+    const drift = v.currentTime - target;
+    // Play at a steady speed: constant small corrections are visible as hitches.
+    // Being up to 2 s apart is fine, so only jump after a skip or a long stall.
+    const canJump = has || (isFile && performance.now() - jumped > 4000); // give it time to load
+    if (Math.abs(drift) > 2 && canJump && !v.seeking) {
+      jumped = performance.now();
+      v.currentTime = target;
+    }
+    if (v.playbackRate !== state.rate) v.playbackRate = state.rate;
+    if (state.paused && !v.paused) v.pause();
+    if (!state.paused && v.paused) v.play().catch(() => {});
+  }
+
+  p.ondatachannel = ({ channel }) => {
+    channel.binaryType = 'arraybuffer';
+    if (channel.label === 'state') {
+      channel.onmessage = e => {
+        const m = JSON.parse(e.data);
+        if (m.subtitles) return showSubtitles(m);
+        state = { ...m, at: performance.now() };
+        follow();
+      };
+      return;
+    }
+    if (channel.label === 'file') {
+      playFile(channel).catch(e => { problem = e.message; });
+      return;
+    }
+    let filled = 0;
+    channel.onmessage = e => {
+      if (typeof e.data === 'string') {
+        current = JSON.parse(e.data);
+        filled = 0;
+        if (!current.size) return queue(current);
+        current.data = new Uint8Array(current.size);
+        return;
+      }
+      current.data.set(new Uint8Array(e.data), filled);
+      filled += e.data.byteLength;
+      received += e.data.byteLength;
+      if (filled === current.size) queue(current);
+    };
+  };
+
+  let ticks = 0;
+  timer = setInterval(() => {
+    if (!alive()) return;
+    const now = performance.now(), s = (now - at) / 1000, q = v.getVideoPlaybackQuality();
+    let ahead = 0;
+    for (let i = 0; i < v.buffered.length; i++) if (v.buffered.start(i) <= v.currentTime && v.buffered.end(i) >= v.currentTime) ahead = v.buffered.end(i) - v.currentTime;
+    const behind = state ? state.time + (state.paused ? 0 : (now - state.at) / 1000) - v.currentTime : 0;
+    say(`${isFile ? 'FILE' : 'COPY'} ${v.videoWidth}x${v.videoHeight} @ ${Math.max(0, Math.round((q.totalVideoFrames - lastFrames) / s))} fps | `
+      + `${((received - last) * 8 / 1e6 / s).toFixed(1)} Mbps, ${(received / 1e6).toFixed(1)} MB total | at ${v.currentTime.toFixed(0)} s, `
+      + `${ahead.toFixed(0)} s loaded ahead${isFile ? ` + ${(loadedAhead() / 1e6).toFixed(0)} MB` : ''} | behind phone ${behind.toFixed(1)} s | dropped ${q.droppedVideoFrames}`
+      + `${v.paused ? ' | paused' : ''}${problem || v.error ? ` | ${problem || v.error.message}` : ''}`, ticks++);
+    last = received; lastFrames = q.totalVideoFrames; at = now;
+  }, 1000);
+}
+const ws = new WebSocket(`ws://${location.host}/viewer`);
+ws.onclose = () => { $('status').textContent = 'Viewer server stopped or opened in another tab. Reload to reconnect.'; };
+
+ws.onmessage = async e => {
+  const offer = JSON.parse(e.data);
+  if (offer.type !== 'offer' && offer.type !== 'gone') return;
+  clearInterval(timer);
+  pc?.close();
+  if (offer.type === 'gone') {
+    pc = undefined;
+    $('video').srcObject = null;
+    $('video').removeAttribute('src');
+    $('video').load();
+    $('status').textContent = 'The phone stopped streaming. Waiting for it to start again.';
+    return;
+  }
+  const p = pc = new RTCPeerConnection();
+  if (!offer.sdp.includes('m=video')) {
+    playCopy(p, (text, ticks) => {
+      $('status').textContent = text;
+      if (ticks % 5 === 0 && ws.readyState === 1) ws.send(JSON.stringify({ type: 'stats', text }));
+    });
+  } else {
+    $('video').removeAttribute('src');
+    $('video').playbackRate = 1;
+  }
+  p.ontrack = t => { $('video').srcObject = t.streams[0]; };
+  p.onconnectionstatechange = () => { if (p === pc) $('status').textContent = `Connection: ${p.connectionState}`; };
+  await p.setRemoteDescription(offer);
+  await p.setLocalDescription();
+  if (p.iceGatheringState !== 'complete') {
+    await new Promise(done => {
+      p.onicegatheringstatechange = () => p.iceGatheringState === 'complete' && done();
+    });
+  }
+  if (p !== pc) return;
+  ws.send(JSON.stringify({ type: 'answer', sdp: p.localDescription.sdp }));
+
+  if (!offer.sdp.includes('m=video')) return;
+  let last, lastEnergy = 0, ticks = 0;
+  timer = setInterval(async () => {
+    const r = await p.getStats();
+    if (p !== pc) return;
+    const all = [...r.values()];
+    const i = all.find(s => s.type === 'inbound-rtp' && s.kind === 'video');
+    const sound = all.find(s => s.type === 'inbound-rtp' && s.kind === 'audio');
+    const pair = all.find(s => s.type === 'candidate-pair' && s.nominated);
+    let text = `Connection: ${p.connectionState}`;
+    if (i?.frameWidth) {
+      const mbps = last ? (i.bytesReceived - last.bytesReceived) * 8 / (i.timestamp - last.timestamp) / 1000 : 0;
+      text = `${i.frameWidth}x${i.frameHeight} @ ${i.framesPerSecond ?? 0} fps | ${mbps.toFixed(1)} Mbps | `
+        + `${r.get(i.codecId)?.mimeType ?? '-'} | lost ${i.packetsLost} | dropped ${i.framesDropped} | `
+        + `freezes ${i.freezeCount ?? 0} | audio ${!sound?.bytesReceived ? 'no' : sound.totalAudioEnergy > lastEnergy ? 'yes' : 'silent'} | `
+        + `RTT ${Math.round((pair?.currentRoundTripTime ?? 0) * 1000)} ms`;
+    }
+    last = i;
+    lastEnergy = sound?.totalAudioEnergy ?? 0;
+    $('status').textContent = text;
+    if (ticks++ % 5 === 0 && ws.readyState === 1) ws.send(JSON.stringify({ type: 'stats', text }));
+  }, 1000);
+};
+</script>
+</html>
