@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Tab share quality test</title>
+<style>
+  body { font: 14px system-ui; margin: 16px; background: #111; color: #eee; }
+  figure { margin: 12px 0; }
+  #local { width: 320px; }
+  video { display: block; background: #000; }
+  #remote { max-width: 100%; }
+  pre { font-size: 14px; line-height: 1.5; }
+</style>
+
+<button id="start">Share a tab</button>
+<button id="stop" disabled>Stop</button>
+<label>Capture size
+  <select id="size">
+    <option value="1920x1080">1080p</option>
+    <option value="2560x1440" selected>1440p</option>
+    <option value="3840x2160">4K</option>
+  </select>
+</label>
+<label>Max bitrate
+  <select id="bitrate">
+    <option value="1">1 Mbps</option>
+    <option value="2.5">2.5 Mbps</option>
+    <option value="5">5 Mbps</option>
+    <option value="8">8 Mbps</option>
+    <option value="15" selected>15 Mbps</option>
+    <option value="30">30 Mbps</option>
+  </select>
+</label>
+<label>Codec
+  <select id="codec">
+    <option>VP9</option>
+    <option>H264</option>
+    <option>AV1</option>
+    <option>VP8</option>
+  </select>
+</label>
+<label>FPS
+  <select id="fps"><option>30</option><option>60</option></select>
+</label>
+
+<pre id="stats">Not sharing.</pre>
+<figure><figcaption>Received (what the other person sees; use fullscreen to judge it)</figcaption><video id="remote" autoplay muted playsinline controls></video></figure>
+<figure><figcaption>Captured (before WebRTC)</figcaption><video id="local" autoplay muted playsinline controls></video></figure>
+
+<script>
+const $ = id => document.getElementById(id);
+let a, b, stream, sender, timer;
+
+async function applyBitrate() {
+  if (!sender) return;
+  const p = sender.getParameters();
+  if (!p.encodings?.length) return;
+  p.encodings[0].maxBitrate = $('bitrate').value * 1e6;
+  p.encodings[0].scaleResolutionDownBy = 1;
+  // Under pressure, drop frames instead of resolution.
+  p.degradationPreference = 'maintain-resolution';
+  await sender.setParameters(p);
+}
+
+// Put the chosen codec first; the rest stay as fallbacks.
+function preferCodec(pc) {
+  const all = RTCRtpReceiver.getCapabilities('video').codecs;
+  const want = `video/${$('codec').value}`.toLowerCase();
+  const hit = c => c.mimeType.toLowerCase() === want;
+  pc.getTransceivers().find(t => t.sender === sender)
+    .setCodecPreferences([...all.filter(hit), ...all.filter(c => !hit(c))]);
+}
+
+// Chrome starts near 300 kbps and ramps up slowly; this starts it higher.
+function withStartBitrate(sdp, kbps) {
+  const param = `x-google-start-bitrate=${kbps}`;
+  return sdp.split(/(?=^m=)/m).map(m => {
+    if (!m.startsWith('m=video')) return m;
+    for (const [line, pt] of [...m.matchAll(/^a=rtpmap:(\d+) (?:VP8|VP9|H264|AV1)\/90000/gm)]) {
+      const fmtp = new RegExp(`^a=fmtp:${pt} [^\\r\\n]*`, 'm');
+      m = fmtp.test(m) ? m.replace(fmtp, f => `${f};${param}`)
+                       : m.replace(line, `${line}\r\na=fmtp:${pt} ${param}`);
+    }
+    return m;
+  }).join('');
+}
+
+function stop() {
+  clearInterval(timer);
+  stream?.getTracks().forEach(t => t.stop());
+  a?.close(); b?.close();
+  a = b = stream = sender = null;
+  $('local').srcObject = $('remote').srcObject = null;
+  $('start').disabled = false;
+  $('stop').disabled = true;
+  $('stats').textContent = 'Not sharing.';
+}
+
+async function start() {
+  $('start').disabled = true;
+  try {
+    // The whole tab is captured, so ask for more than the video's own size:
+    // Chrome renders the tab with more detail when a larger size is requested.
+    const [width, height] = $('size').value.split('x').map(Number);
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { width: { ideal: width }, height: { ideal: height }, frameRate: { ideal: +$('fps').value } },
+      audio: true,
+    });
+    $('stop').disabled = false;
+    const track = stream.getVideoTracks()[0];
+    track.contentHint = 'motion';
+    track.onended = stop;
+    $('local').srcObject = stream;
+
+    // Two peers in one page: real encode/decode, but no real network.
+    a = new RTCPeerConnection();
+    b = new RTCPeerConnection();
+    const pa = a, pb = b;
+    pa.onicecandidate = e => pb.signalingState !== 'closed' && pb.addIceCandidate(e.candidate);
+    pb.onicecandidate = e => pa.signalingState !== 'closed' && pa.addIceCandidate(e.candidate);
+    pb.ontrack = e => { $('remote').srcObject = e.streams[0]; };
+
+    for (const t of stream.getTracks()) {
+      const s = a.addTrack(t, stream);
+      if (t === track) sender = s;
+    }
+    preferCodec(a);
+    await a.setLocalDescription();
+    await b.setRemoteDescription(a.localDescription);
+    await b.setLocalDescription();
+    const startKbps = Math.min($('bitrate').value * 1000, 4000);
+    await a.setRemoteDescription({ type: 'answer', sdp: withStartBitrate(b.localDescription.sdp, startKbps) });
+    await applyBitrate();
+
+    let last;
+    timer = setInterval(async () => {
+      if (!a || !b) return;
+      const [tx, rx] = await Promise.all([a.getStats(), b.getStats()]);
+      if (!stream) return;
+      const find = (r, type) => [...r.values()].find(s => s.type === type && s.kind === 'video');
+      const o = find(tx, 'outbound-rtp'), i = find(rx, 'inbound-rtp');
+      if (!o || !i) return;
+      const mbps = last ? (i.bytesReceived - last.bytesReceived) * 8 / (i.timestamp - last.timestamp) / 1000 : 0;
+      last = i;
+      const c = track.getSettings();
+      $('stats').textContent = [
+        `Captured:   ${c.width}x${c.height}${c.height < 1000 ? '  <- below 1080p: pick a larger capture size' : ''}`,
+        `Received:   ${i.frameWidth ?? '-'}x${i.frameHeight ?? '-'} @ ${i.framesPerSecond ?? 0} fps`,
+        `Bitrate:    ${mbps.toFixed(2)} Mbps`,
+        `Codec:      ${rx.get(i.codecId)?.mimeType ?? '-'}`,
+        `Dropped:    ${i.framesDropped ?? 0} frames`,
+        `Limited by: ${o.qualityLimitationReason ?? '-'}`,
+        `Audio:      ${stream.getAudioTracks().length ? 'yes' : 'no'}`,
+      ].join('\n');
+    }, 1000);
+  } catch (err) {
+    stop();
+    $('stats').textContent = `${err.name}: ${err.message}`;
+  }
+}
+
+$('start').onclick = start;
+$('stop').onclick = stop;
+$('bitrate').onchange = applyBitrate;
+</script>
+</html>
